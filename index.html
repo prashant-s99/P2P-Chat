@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>P2P Chat (WebRTC)</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 560px; margin: 40px auto; padding: 0 16px; }
+  #status { padding: 8px 12px; border-radius: 6px; margin-bottom: 16px; font-size: 14px; }
+  .disconnected { background: #fde2e2; color: #a12626; }
+  .connecting { background: #fff3cd; color: #8a6d00; }
+  .connected { background: #d4edda; color: #1e7431; }
+  #log { border: 1px solid #ddd; border-radius: 8px; height: 320px; overflow-y: auto; padding: 12px; margin-bottom: 12px; }
+  .msg { margin: 4px 0; padding: 6px 10px; border-radius: 6px; max-width: 75%; }
+  .me { background: #dbeafe; margin-left: auto; text-align: right; }
+  .them { background: #f1f1f1; }
+  .sys { color: #888; font-size: 12px; text-align: center; }
+  #inputRow { display: flex; gap: 8px; }
+  #msgInput { flex: 1; padding: 8px; }
+  #roomRow { display: flex; gap: 8px; margin-bottom: 12px; }
+  #roomInput { flex: 1; padding: 8px; }
+  button { padding: 8px 14px; cursor: pointer; }
+</style>
+</head>
+<body>
+  <h2>P2P Chat</h2>
+
+  <div id="roomRow">
+    <input id="roomInput" placeholder="Room name (share this with the other person)" />
+    <button id="joinBtn">Join Room</button>
+  </div>
+
+  <div id="status" class="disconnected">Not connected</div>
+  <div id="log"></div>
+
+  <div id="inputRow">
+    <input id="msgInput" placeholder="Type a message..." disabled />
+    <button id="sendBtn" disabled>Send</button>
+  </div>
+
+<script>
+// ---- Config ----
+// Point this at your signaling server (see server.js)
+const SIGNALING_URL = 'ws://localhost:8080';
+
+// Free public STUN server (helps peers discover their public IP/port)
+const ICE_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' }
+  // For production, add a TURN server here as a fallback:
+  // { urls: 'turn:your-turn-server.com:3478', username: '...', credential: '...' }
+];
+
+// ---- State ----
+let ws, pc, dataChannel;
+
+const statusEl = document.getElementById('status');
+const logEl = document.getElementById('log');
+const msgInput = document.getElementById('msgInput');
+const sendBtn = document.getElementById('sendBtn');
+const joinBtn = document.getElementById('joinBtn');
+const roomInput = document.getElementById('roomInput');
+
+function setStatus(text, cls) {
+  statusEl.textContent = text;
+  statusEl.className = cls;
+}
+
+function logMsg(text, cls) {
+  const div = document.createElement('div');
+  div.className = 'msg ' + cls;
+  div.textContent = text;
+  logEl.appendChild(div);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+function logSys(text) {
+  const div = document.createElement('div');
+  div.className = 'sys';
+  div.textContent = text;
+  logEl.appendChild(div);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+// ---- Signaling ----
+joinBtn.onclick = () => {
+  const room = roomInput.value.trim();
+  if (!room) return alert('Enter a room name');
+  joinBtn.disabled = true;
+  roomInput.disabled = true;
+
+  setStatus('Connecting to signaling server...', 'connecting');
+  ws = new WebSocket(SIGNALING_URL);
+
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ type: 'join', room }));
+  };
+
+  ws.onmessage = async (event) => {
+    const msg = JSON.parse(event.data);
+
+    switch (msg.type) {
+      case 'joined':
+        setStatus('Waiting for the other peer...', 'connecting');
+        setupPeerConnection(msg.initiator);
+        break;
+
+      case 'ready':
+        // Both peers present. The initiator creates the offer.
+        if (pc && pc.initiator) {
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          ws.send(JSON.stringify({ type: 'offer', sdp: offer }));
+        }
+        break;
+
+      case 'offer':
+        await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        ws.send(JSON.stringify({ type: 'answer', sdp: answer }));
+        break;
+
+      case 'answer':
+        await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+        break;
+
+      case 'ice-candidate':
+        if (msg.candidate) {
+          try { await pc.addIceCandidate(msg.candidate); } catch (e) { console.warn(e); }
+        }
+        break;
+
+      case 'room-full':
+        setStatus('Room is full (max 2 people)', 'disconnected');
+        break;
+
+      case 'peer-left':
+        setStatus('Other peer disconnected', 'disconnected');
+        msgInput.disabled = true;
+        sendBtn.disabled = true;
+        logSys('The other peer left.');
+        break;
+    }
+  };
+};
+
+// ---- WebRTC ----
+function setupPeerConnection(isInitiator) {
+  pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+  pc.initiator = isInitiator;
+
+  pc.onicecandidate = (event) => {
+    if (event.candidate) {
+      ws.send(JSON.stringify({ type: 'ice-candidate', candidate: event.candidate }));
+    }
+  };
+
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'connected') {
+      setStatus('Connected directly (P2P) — server is no longer in the loop', 'connected');
+    } else if (['disconnected', 'failed', 'closed'].includes(pc.connectionState)) {
+      setStatus('Connection lost', 'disconnected');
+      msgInput.disabled = true;
+      sendBtn.disabled = true;
+    }
+  };
+
+  if (isInitiator) {
+    dataChannel = pc.createDataChannel('chat');
+    setupDataChannel();
+  } else {
+    pc.ondatachannel = (event) => {
+      dataChannel = event.channel;
+      setupDataChannel();
+    };
+  }
+}
+
+function setupDataChannel() {
+  dataChannel.onopen = () => {
+    msgInput.disabled = false;
+    sendBtn.disabled = false;
+    logSys('Data channel open — you can chat now.');
+  };
+
+  dataChannel.onmessage = (event) => {
+    logMsg(event.data, 'them');
+  };
+
+  dataChannel.onclose = () => {
+    msgInput.disabled = true;
+    sendBtn.disabled = true;
+  };
+}
+
+// ---- Sending ----
+function sendMessage() {
+  const text = msgInput.value.trim();
+  if (!text || !dataChannel || dataChannel.readyState !== 'open') return;
+  dataChannel.send(text);
+  logMsg(text, 'me');
+  msgInput.value = '';
+}
+
+sendBtn.onclick = sendMessage;
+msgInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') sendMessage();
+});
+</script>
+</body>
+</html>
